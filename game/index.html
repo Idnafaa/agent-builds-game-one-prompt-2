@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NEON DODGE — built from one prompt</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #04040c; height: 100%; }
+  body {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    font-family: "Segoe UI", system-ui, sans-serif; color: #cfe9ff; min-height: 100vh;
+  }
+  h1 {
+    margin: 10px 0 4px; font-size: 26px; letter-spacing: 4px; color: #39e6ff;
+    text-shadow: 0 0 12px #39e6ff, 0 0 34px #0e6d84; font-weight: 800;
+  }
+  p.hint { margin: 0 0 10px; font-size: 13px; color: #7fa6c9; }
+  #wrap { position: relative; }
+  canvas {
+    background: #05050f; border: 2px solid #123a4d; border-radius: 10px;
+    box-shadow: 0 0 28px rgba(57, 230, 255, .25), inset 0 0 60px rgba(10, 20, 60, .6);
+    display: block; max-width: 94vw; height: auto;
+  }
+  #hud {
+    position: absolute; top: 10px; left: 14px; right: 14px;
+    display: flex; justify-content: space-between; font-size: 17px; font-weight: 700;
+    color: #eaf7ff; text-shadow: 0 0 8px rgba(57,230,255,.8); pointer-events: none;
+  }
+  #overlay {
+    position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+    flex-direction: column; background: rgba(3, 3, 14, .72); border-radius: 10px; text-align: center;
+  }
+  #overlay .big {
+    font-size: 44px; letter-spacing: 5px; color: #ff5470; font-weight: 900;
+    text-shadow: 0 0 16px #ff5470, 0 0 44px #8c1030;
+  }
+  #overlay .sub { margin-top: 10px; font-size: 17px; color: #eaf7ff; }
+  #overlay .again { margin-top: 16px; font-size: 14px; color: #7fa6c9; }
+</style>
+</head>
+<body>
+<h1>NEON DODGE</h1>
+<p class="hint">Dodge the meteors, catch the stars. Arrow keys / A,D or mouse — the demo pilot flies until you take over.</p>
+<div id="wrap">
+  <canvas id="game" width="960" height="540"></canvas>
+  <div id="hud"><span id="score">SCORE 0</span><span id="mode">DEMO PILOT</span><span id="lives">♥♥♥</span></div>
+  <div id="overlay">
+    <div class="big">GAME OVER</div>
+    <div class="sub" id="final">Score 0</div>
+    <div class="again">Press Enter or click to fly again</div>
+  </div>
+</div>
+<script>
+"use strict";
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const W = cv.width, H = cv.height;
+
+const scoreEl = document.getElementById("score");
+const livesEl = document.getElementById("lives");
+const modeEl = document.getElementById("mode");
+const overlay = document.getElementById("overlay");
+const finalEl = document.getElementById("final");
+
+// --- world state -----------------------------------------------------------
+let ship, meteors, pickups, backdrop, keys, auto, score, lives, clock, over, guardUntil;
+
+function seedBackdrop() {
+  backdrop = [];
+  for (let i = 0; i < 130; i++) {
+    backdrop.push({ x: Math.random() * W, y: Math.random() * H, z: 0.3 + Math.random() * 0.9 });
+  }
+}
+
+function reset() {
+  ship = { x: W / 2, y: H - 64, r: 15, speed: 430 };
+  meteors = [];
+  pickups = [];
+  keys = {};
+  auto = true;
+  score = 0;
+  lives = 3;
+  clock = 0;
+  over = false;
+  guardUntil = 0;
+  seedBackdrop();
+  overlay.style.display = "none";
+  syncHud();
+}
+
+function syncHud() {
+  scoreEl.textContent = "SCORE " + score;
+  livesEl.textContent = "♥".repeat(Math.max(0, lives));
+  modeEl.textContent = auto ? "DEMO PILOT" : "YOU FLY";
+}
+
+// --- input: any real input hands control to the player ---------------------
+function takeControl() { if (auto) { auto = false; syncHud(); } }
+addEventListener("keydown", (e) => {
+  keys[e.key.toLowerCase()] = true;
+  if (e.key === "Enter" && over) reset();
+  if (["arrowleft", "arrowright", "arrowup", "arrowdown", " "].includes(e.key.toLowerCase())) e.preventDefault();
+  takeControl();
+});
+addEventListener("keyup", (e) => { keys[e.key.toLowerCase()] = false; });
+cv.addEventListener("mousemove", (e) => {
+  const box = cv.getBoundingClientRect();
+  ship.x = (e.clientX - box.left) * (W / box.width);
+  ship.y = (e.clientY - box.top) * (H / box.height);
+  takeControl();
+});
+cv.addEventListener("click", () => { if (over) reset(); });
+
+// --- spawning ---------------------------------------------------------------
+function dropMeteor() {
+  const fall = 130 + clock * 7 + Math.random() * 120;
+  meteors.push({
+    x: 20 + Math.random() * (W - 40), y: -30,
+    r: 13 + Math.random() * 17, vy: fall, sway: Math.random() * Math.PI * 2,
+  });
+}
+function dropStar() {
+  pickups.push({ x: 24 + Math.random() * (W - 48), y: -18, r: 9, vy: 74 + Math.random() * 40, spin: 0 });
+}
+
+// --- the demo pilot ----------------------------------------------------------
+// Steer for the nearest star, but shy away from any meteor whose path
+// crosses the ship's lane. Good enough to look alive on camera and to
+// survive a while; a human does better.
+function pilot(dt) {
+  let aimX = W / 2, aimY = H - 90;
+  let best = Infinity;
+  for (const s of pickups) {
+    const d = Math.abs(s.x - ship.x) + Math.abs(s.y - ship.y) * 0.4;
+    if (d < best) { best = d; aimX = s.x; aimY = Math.max(H - 150, s.y); }
+  }
+  let flee = 0;
+  for (const m of meteors) {
+    const ahead = m.y < ship.y && m.y > ship.y - 260;
+    const lane = Math.abs(m.x - ship.x) < m.r + 52;
+    if (ahead && lane) flee += ship.x < m.x ? -1 : 1;
+  }
+  const tx = flee !== 0 ? ship.x + flee * 190 : aimX;
+  const ty = flee !== 0 ? H - 70 : aimY;
+  const step = ship.speed * 0.92 * dt;
+  ship.x += Math.max(-step, Math.min(step, tx - ship.x));
+  ship.y += Math.max(-step, Math.min(step, ty - ship.y));
+}
+
+// --- update ------------------------------------------------------------------
+function step(dt) {
+  if (over) return;
+  clock += dt;
+  score += Math.floor(dt * 10);
+  if (score % 10 === 0) syncHud();
+
+  if (Math.random() < dt * (0.85 + clock / 26)) dropMeteor();
+  if (Math.random() < dt * 0.55) dropStar();
+
+  if (auto) pilot(dt);
+  else {
+    const s = ship.speed * dt;
+    if (keys["arrowleft"] || keys["a"]) ship.x -= s;
+    if (keys["arrowright"] || keys["d"]) ship.x += s;
+    if (keys["arrowup"] || keys["w"]) ship.y -= s;
+    if (keys["arrowdown"] || keys["s"]) ship.y += s;
+  }
+  ship.x = Math.max(ship.r, Math.min(W - ship.r, ship.x));
+  ship.y = Math.max(H / 2, Math.min(H - ship.r, ship.y));
+
+  for (const b of backdrop) { b.y += b.z * 26 * dt; if (b.y > H) { b.y = 0; b.x = Math.random() * W; } }
+
+  for (const m of meteors) { m.y += m.vy * dt; m.sway += dt * 2; m.x += Math.sin(m.sway) * 14 * dt; }
+  meteors = meteors.filter((m) => m.y - m.r < H + 40);
+
+  for (const s of pickups) { s.y += s.vy * dt; s.spin += dt * 3; }
+  pickups = pickups.filter((s) => s.y - s.r < H + 30);
+
+  for (const s of [...pickups]) {
+    if (Math.hypot(s.x - ship.x, s.y - ship.y) < s.r + ship.r + 4) {
+      pickups.splice(pickups.indexOf(s), 1);
+      score += 25;
+      syncHud();
+    }
+  }
+
+  if (performance.now() > guardUntil) {
+    for (const m of meteors) {
+      if (Math.hypot(m.x - ship.x, m.y - ship.y) < m.r + ship.r - 5) {
+        lives -= 1;
+        guardUntil = performance.now() + 1600;
+        meteors.splice(meteors.indexOf(m), 1);
+        syncHud();
+        if (lives <= 0) {
+          over = true;
+          finalEl.textContent = "Score " + score + " — built from one prompt, in one session.";
+          overlay.style.display = "flex";
+        }
+        break;
+      }
+    }
+  }
+}
+
+// --- drawing -----------------------------------------------------------------
+function glow(color, blur) { ctx.shadowColor = color; ctx.shadowBlur = blur; }
+
+function drawShip() {
+  const blink = performance.now() < guardUntil && Math.floor(performance.now() / 120) % 2 === 0;
+  if (blink) return;
+  ctx.save();
+  ctx.translate(ship.x, ship.y);
+  glow("#39e6ff", 18);
+  ctx.fillStyle = "#0b2b3d";
+  ctx.strokeStyle = "#39e6ff";
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  ctx.moveTo(0, -20); ctx.lineTo(15, 13); ctx.lineTo(5, 8); ctx.lineTo(-5, 8); ctx.lineTo(-15, 13);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  glow("#ffb347", 16);
+  ctx.fillStyle = "#ffd76a";
+  ctx.beginPath();
+  ctx.moveTo(-4, 12); ctx.lineTo(0, 22 + Math.random() * 7); ctx.lineTo(4, 12);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+  ctx.shadowBlur = 0;
+}
+
+function drawStarShape(s) {
+  ctx.save();
+  ctx.translate(s.x, s.y);
+  ctx.rotate(s.spin);
+  glow("#ffe95e", 15);
+  ctx.fillStyle = "#ffe95e";
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const rad = i % 2 === 0 ? s.r + 3 : (s.r + 3) * 0.45;
+    const a = (Math.PI / 5) * i - Math.PI / 2;
+    ctx[i === 0 ? "moveTo" : "lineTo"](Math.cos(a) * rad, Math.sin(a) * rad);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+  ctx.shadowBlur = 0;
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = "#cfd8ff";
+  for (const b of backdrop) { ctx.globalAlpha = 0.25 + b.z * 0.5; ctx.fillRect(b.x, b.y, 2, 2); }
+  ctx.globalAlpha = 1;
+  for (const s of pickups) drawStarShape(s);
+  for (const m of meteors) {
+    glow("#ff7a3c", 18);
+    const g = ctx.createRadialGradient(m.x - 4, m.y - 5, 2, m.x, m.y, m.r);
+    g.addColorStop(0, "#ffd2a1"); g.addColorStop(0.55, "#ff7a3c"); g.addColorStop(1, "#8c2b05");
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.shadowBlur = 0;
+  drawShip();
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  step(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+
+reset();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
